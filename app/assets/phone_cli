@@ -1,0 +1,294 @@
+#!/usr/bin/python3
+"""phone — Android screen & control tool for Claude Code (runs inside PhoneAgent chroot).
+Talks to rootd on 127.0.0.1:8765 (root, Android namespace).
+"""
+import base64
+import json
+import os
+import re
+import shlex
+import socket
+import sys
+import time
+
+TOKEN_FILES = ['/opt/pa_token', '/data/local/tmp/.pa_token', '/etc/pa_token']
+
+def get_token():
+    for p in TOKEN_FILES:
+        try:
+            return open(p).read().strip()
+        except Exception:
+            pass
+    raise RuntimeError('phone: token file not found (run App initialization first)')
+
+def rpc(obj, raw_payload=None, timeout=35):
+    obj = dict(obj)
+    obj['token'] = get_token()
+    data = (json.dumps(obj, ensure_ascii=False) + '\n').encode('utf-8')
+    if raw_payload is not None:
+        data += raw_payload
+    last_exc = None
+    sock = None
+    for attempt in range(4):
+        try:
+            sock = socket.create_connection(('127.0.0.1', 8765), timeout=timeout + 5)
+            break
+        except Exception as e:
+            last_exc = e
+            time.sleep(0.3 * (attempt + 1))
+    if sock is None:
+        raise RuntimeError(f'cannot connect to rootd on 8765 (is Root service running in App?): {last_exc}')
+    with sock as s:
+        s.settimeout(timeout + 5)
+        s.sendall(data)
+        buf = b''
+        while b'\n' not in buf:
+            ch = s.recv(4096)
+            if not ch:
+                raise RuntimeError('rootd connection closed')
+            buf += ch
+        nl = buf.index(b'\n')
+        hdr = json.loads(buf[:nl].decode('utf-8'))
+        want = hdr.get('out_len', 0) + hdr.get('err_len', 0)
+        body = bytearray(buf[nl + 1:])
+        while len(body) < want:
+            chunk = s.recv(min(1 << 20, want - len(body)))
+            if not chunk:
+                break
+            body.extend(chunk)
+        return hdr.get('rc', -1), bytes(body[:hdr['out_len']]), bytes(body[hdr['out_len']:hdr['out_len'] + hdr['err_len']])
+
+def sh(cmd, timeout=30):
+    return rpc({'cmd': cmd, 'timeout': timeout}, timeout=timeout)
+
+def screen_size():
+    rc, out, _ = sh('wm size')
+    m = re.search(r'(\d+)x(\d+)', out.decode(errors='replace'))
+    return (int(m.group(1)), int(m.group(2))) if m else (1080, 2400)
+
+def current_focus():
+    rc, out, _ = sh('dumpsys window | grep mCurrentFocus')
+    return out.decode(errors='replace').strip()
+
+def cmd_shot(args):
+    out_path = args[0] if args else '/tmp/phone_screen.png'
+    rc, out, err = sh('screencap -p', timeout=20)
+    idx = out.find(b'\x89PNG\r\n\x1a\n')
+    if idx < 0:
+        print('screenshot failed:', err.decode(errors='replace'), file=sys.stderr)
+        sys.exit(1)
+    png = out[idx:]
+    with open(out_path, 'wb') as f:
+        f.write(png)
+    w, h = screen_size()
+    print(f'Saved screenshot: {out_path} ({w}x{h}, {len(png)} bytes). Use Read tool on {out_path} to view it.')
+
+def dump_xml():
+    rc, out, err = sh('rm -f /data/local/tmp/.pa_ui.xml; uiautomator dump /data/local/tmp/.pa_ui.xml >/dev/null 2>&1; cat /data/local/tmp/.pa_ui.xml; rm -f /data/local/tmp/.pa_ui.xml', timeout=30)
+    txt = out.decode('utf-8', errors='replace')
+    i = txt.find('<hierarchy')
+    if i < 0:
+        i = txt.find('<?xml')
+    return txt[i:] if i >= 0 else ''
+
+def parse_nodes(xml):
+    import xml.etree.ElementTree as ET
+    nodes = []
+    try:
+        root = ET.fromstring(xml)
+    except Exception:
+        return nodes
+    for el in root.iter('node'):
+        text = el.get('text') or ''
+        desc = el.get('content-desc') or ''
+        rid = el.get('resource-id') or ''
+        cls = (el.get('class') or '').split('.')[-1]
+        bounds = el.get('bounds') or ''
+        clickable = el.get('clickable') == 'true'
+        pwd = el.get('password') == 'true'
+        m = re.findall(r'\d+', bounds)
+        if len(m) != 4:
+            continue
+        x1, y1, x2, y2 = map(int, m)
+        if x2 <= x1 or y2 <= y1:
+            continue
+        cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
+        label = '***[密码框]***' if pwd else (text or desc)
+        nodes.append({
+            'text': '' if pwd else text,
+            'desc': '' if pwd else desc,
+            'label': label,
+            'cls': cls,
+            'clickable': clickable,
+            'cx': cx, 'cy': cy,
+            'box': (x1, y1, x2, y2),
+        })
+    return nodes
+
+def cmd_ui(args):
+    xml = dump_xml()
+    nodes = parse_nodes(xml)
+    w, h = screen_size()
+    print(f'Screen {w}x{h}, {len(nodes)} visible nodes. Coordinates below are screen pixels (x y):')
+    shown = 0
+    for n in nodes:
+        if not n['label'] and not n['clickable']:
+            continue
+        if shown >= 150:
+            print('... (truncated at 150 items, use phone tap-text or screenshot)')
+            break
+        tag = '[可点]' if n['clickable'] else ''
+        info = f"({n['cx']},{n['cy']})"
+        lbl = n['label'].replace('\n', ' ')[:40]
+        extra = f" <{n['cls']}>" if n['cls'] and n['cls'] != 'TextView' else ''
+        print(f'  {info} {tag} {lbl}{extra}')
+        shown += 1
+
+def check_focus_safe(force):
+    foc = current_focus()
+    if not force and 'com.android.systemui' in foc and 'Keyguard' in foc:
+        print('WARNING: lockscreen appears visible. Run `phone wake` or unlock manually.', file=sys.stderr)
+
+def cmd_tap(args):
+    force = '--force' in args
+    args = [a for a in args if a != '--force']
+    x, y = int(float(args[0])), int(float(args[1]))
+    check_focus_safe(force)
+    rc, out, err = sh(f'input tap {x} {y}', timeout=10)
+    print(f'tap ({x},{y}) -> rc={rc}')
+
+def find_node(target):
+    xml = dump_xml()
+    nodes = parse_nodes(xml)
+    # Exact text first, then exact desc, then substring (prefer clickable & shortest label)
+    for pred in [
+        lambda n: n['text'] == target or n['desc'] == target,
+        lambda n: target in n['label'] and n['label'] != '***[密码框]***',
+        lambda n: target.lower() in n['label'].lower() and n['label'] != '***[密码框]***',
+    ]:
+        matches = [n for n in nodes if pred(n)]
+        if matches:
+            matches.sort(key=lambda n: (not n['clickable'], len(n['label'])))
+            return matches[0]
+    return None
+
+def cmd_tap_text(args):
+    if not args:
+        print('usage: phone tap-text <文字> [--index N] [--force]')
+        sys.exit(2)
+    target = args[0]
+    force = '--force' in args
+    idx = 0
+    if '--index' in args:
+        idx = int(args[args.index('--index') + 1]) - 1
+    xml = dump_xml()
+    nodes = parse_nodes(xml)
+    matches = [n for n in nodes if n['label'] == target and n['label'] != '***[密码框]***']
+    if not matches:
+        matches = [n for n in nodes if target in n['label'] and n['label'] != '***[密码框]***' and target.lower() in n['label'].lower()]
+    matches.sort(key=lambda n: (not n['clickable'], len(n['label'])))
+    if not matches or idx >= len(matches):
+        print(f'NOT FOUND: "{target}" not on current screen. Try `phone ui` or `phone shot` to see actual screen.')
+        sys.exit(1)
+    n = matches[idx]
+    check_focus_safe(force)
+    rc, out, err = sh(f"input tap {n['cx']} {n['cy']}", timeout=10)
+    print(f'tapped "{n["label"]}" at ({n["cx"]},{n["cy"]}) rc={rc}')
+
+def cmd_swipe(args):
+    x1, y1, x2, y2 = map(lambda v: int(float(v)), args[:4])
+    ms = int(args[4]) if len(args) > 4 else 350
+    sh(f'input swipe {x1} {y1} {x2} {y2} {ms}', timeout=15)
+    print(f'swipe ({x1},{y1})->({x2},{y2}) {ms}ms')
+
+def cmd_key(args):
+    k = args[0].upper()
+    if k.isdigit():
+        kc = k
+    else:
+        kc = k if k.startswith('KEYCODE_') else 'KEYCODE_' + k
+    sh(f'input keyevent {kc}', timeout=10)
+    print(f'key {kc}')
+
+def input_unicode(text):
+    # Upload text bytes via binary upload to a file root can read and all apps can read
+    tmp_remote = '/data/local/tmp/.pa_input_text.bin'
+    rpc({'upload': tmp_remote, 'size': len(text.encode('utf-8')), 'mode': 0o644}, raw_payload=text.encode('utf-8'))
+    sh(f'chmod 644 {tmp_remote} && chcon u:object_r:shell_data_file:s0 {tmp_remote} 2>/dev/null || true')
+    # Trigger App BridgeReceiver to feed IME and restore previous input method
+    rc, out, err = sh(
+        f'am broadcast -n com.phoneagent.app/.BridgeReceiver -a com.phoneagent.IME_COMMIT --es path {tmp_remote} >/dev/null 2>&1; '
+        'for i in $(seq 1 40); do [ -f /data/local/tmp/.pa_ime_done ] && break; sleep 0.1; done; '
+        'rm -f /data/local/tmp/.pa_ime_done', timeout=15)
+    return rc == 0
+
+def cmd_text(args):
+    text = ' '.join(args)
+    # Use IME for anything containing non-ASCII or spaces/special chars (100% fidelity, no keyboard popup)
+    if text.isascii() and text and all(c.isalnum() or c in '._-/:=@%+*' for c in text):
+        sh(f"input text {shlex.quote(text)}", timeout=10)
+        print('input (input text) ok')
+    else:
+        ok = input_unicode(text)
+        print('input (IME commit) ok' if ok else 'input (IME commit) fallback to clipboard', '')
+
+def cmd_open(args):
+    target = args[0]
+    if target.startswith('http://') or target.startswith('https://'):
+        sh(f'am start -a android.intent.action.VIEW -d {shlex.quote(target)}')
+    elif '/' in target:
+        sh(f'am start -n {shlex.quote(target)}')
+    else:
+        sh(f'monkey -p {shlex.quote(target)} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 || am start $(cmd package resolve-activity --brief {shlex.quote(target)} | tail -1)')
+    time.sleep(1.2)
+    print('focus:', current_focus())
+
+def cmd_wake():
+    sh('input keyevent KEYCODE_WAKEUP; sleep 0.5; wm dismiss-keyguard 2>/dev/null || input swipe 500 2200 500 800 200', timeout=10)
+    print('wake:', current_focus())
+
+def main():
+    if len(sys.argv) < 2:
+        print('Usage: phone <shot|ui|tap|tap-text|swipe|key|text|open|home|back|wake|focus|size|root>')
+        return
+    sub, args = sys.argv[1], sys.argv[2:]
+    if sub == 'shot' or sub == 'screenshot':
+        cmd_shot(args)
+    elif sub == 'ui':
+        cmd_ui(args)
+    elif sub == 'tap':
+        cmd_tap(args)
+    elif sub in ('tap-text', 'click-text'):
+        cmd_tap_text(args)
+    elif sub == 'swipe':
+        cmd_swipe(args)
+    elif sub == 'key':
+        cmd_key(args)
+    elif sub == 'text':
+        cmd_text(args)
+    elif sub == 'open':
+        cmd_open(args)
+    elif sub == 'home':
+        sh('input keyevent KEYCODE_HOME')
+        print('HOME ->', current_focus())
+    elif sub == 'back':
+        sh('input keyevent KEYCODE_BACK')
+        print('BACK ->', current_focus())
+    elif sub == 'wake':
+        cmd_wake()
+    elif sub == 'focus':
+        print(current_focus())
+    elif sub == 'size':
+        print(screen_size())
+    elif sub == 'root':
+        cmd = args[0] if len(args) == 1 else ' '.join(shlex.quote(a) for a in args)
+        rc, out, err = sh(cmd, timeout=60)
+        sys.stdout.buffer.write(out)
+        sys.stderr.buffer.write(err)
+        sys.exit(rc if 0 <= rc <= 255 else 1)
+    else:
+        print('unknown subcommand', sub)
+        sys.exit(2)
+
+if __name__ == '__main__':
+    main()

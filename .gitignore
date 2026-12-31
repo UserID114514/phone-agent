@@ -1,0 +1,14 @@
+# Large offline payload downloaded at build time (goes to Releases or local prepare_payload.py)
+app/assets/claude_bin
+app/assets/rootfs.tar.gz
+app/lib_rootd.so
+
+# Build outputs & keys
+.build/
+dist/
+*.apk
+*.idsig
+*.keystore
+*.jks
+__pycache__/
+*.pyc
