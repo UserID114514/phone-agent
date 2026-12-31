@@ -3,29 +3,64 @@ package com.phoneagent.app;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Intent;
-import android.content.pm.PackageManager;
 import android.graphics.Color;
-import android.graphics.drawable.GradientDrawable;
+import android.graphics.Typeface;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.Settings;
+import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
+import android.view.ViewGroup;
+import android.view.WindowManager;
 import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
-import java.util.List;
 
-/** Minimalist PhoneAgent main UI (iOS / Miuix selectable skins, clean chat-first layout). */
-public class MainActivity extends Activity implements SessionHub.UiListener {
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.Locale;
+
+/**
+ * PhoneAgent — native-terminal-first UI with two design languages:
+ *  iOS  : grouped white cards, hairline dividers, flush tab bar, #007AFF
+ *  Miuix: big squircle cards, floating pill dock, #3482FF
+ */
+public class MainActivity extends Activity implements SessionManager.Listener, SettingsPanel.Host {
     private Theme t;
-    private TextView tvSubStatus, tvPillEnv, tvPillVer, btnActionMain, btnSend;
-    private EditText etPrompt;
-    private LinearLayout logBox, actionBox;
-    private ScrollView logScroll;
-    private boolean rootOk = false, envOk = false;
+    private final Handler handler = new Handler(Looper.getMainLooper());
+
+    private FrameLayout rootFrame;
+    private LinearLayout mainColumn;
+    private LinearLayout headerBar;
+    private TextView tvTitle, tvConnBadge;
+    private View darkBtn, floatBtn, plusBtn;
+
+    private FrameLayout pageContainer;
+    private FrameLayout termPage, historyPage, settingsSummaryPage;
+    private TermView termView;
+    private EditText inputField;
+    private LinearLayout stripRow;
+
+    private LinearLayout historyListBox;
+    private TextView historyStateLabel;
+
+    private FrameLayout bottomNavWrap;
+    private LinearLayout navBar;
+    private final TabIcon[] tabIcons = new TabIcon[3];
+    private final TextView[] tabLabels = new TextView[3];
+    private int currentTab = 0;
+
+    private boolean rootOk = false, envOk = false, initializing = false;
+    private LinearLayout promptOverlay;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -33,514 +68,650 @@ public class MainActivity extends Activity implements SessionHub.UiListener {
         buildUI();
     }
 
+    @Override public Activity activity() { return this; }
+
+    // ==================== UI Construction ====================
     private void buildUI() {
         t = Theme.get(this);
         getWindow().setStatusBarColor(t.bg);
         getWindow().setNavigationBarColor(t.bg);
-        // Light status bar icons for light theme
-        int flags = t.dark ? 0 : 0x00002000; // SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
-        getWindow().getDecorView().setSystemUiVisibility(flags);
-        getWindow().setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        getWindow().getDecorView().setSystemUiVisibility(t.dark ? 0 : 0x00002000);
+        getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
 
-        LinearLayout root = Ui.vbox(this);
-        root.setBackgroundColor(t.bg);
+        rootFrame = new FrameLayout(this);
+        mainColumn = Ui.vbox(this);
+        mainColumn.setBackgroundColor(t.bg);
+        rootFrame.addView(mainColumn);
 
-        // ===== Large Title Header (iOS / Miuix style) =====
-        LinearLayout topBar = Ui.vbox(this);
-        topBar.setPadding(t.dp(this, 20), t.dp(this, 18), t.dp(this, 16), t.dp(this, 10));
+        buildHeader();
+        buildConnBadge();
+        buildPages();
+        buildBottomNav();
+        setContentView(rootFrame);
 
-        LinearLayout titleRow = Ui.hbox(this);
-        TextView title = t.label(this, "PhoneAgent", 30, t.text1, true);
-        if (Theme.MIUIX.equals(t.style)) title.setTextSize(26);
-        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-        titleRow.addView(title, tlp);
-
-        // Compact floating-window toggle pill next to gear
-        TextView btnFloat = t.pillButton(this, "悬浮窗", t.card, t.accent);
-        btnFloat.setPadding(t.dp(this, 14), t.dp(this, 7), t.dp(this, 14), t.dp(this, 7));
-        btnFloat.setOnClickListener(v -> openOverlay());
-        titleRow.addView(btnFloat);
-
-        TextView gear = t.pillButton(this, "控制台", t.card, t.accent);
-        gear.setTextSize(13);
-        gear.setPadding(t.dp(this, 14), t.dp(this, 7), t.dp(this, 14), t.dp(this, 7));
-        LinearLayout.LayoutParams glp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        glp.setMargins(t.dp(this, 8), 0, 0, 0);
-        gear.setOnClickListener(v -> showCommandPanel());
-        titleRow.addView(gear, glp);
-
-        TextView apiBtn = t.pillButton(this, "接口", t.card, t.text2);
-        apiBtn.setTextSize(13);
-        apiBtn.setPadding(t.dp(this, 12), t.dp(this, 7), t.dp(this, 12), t.dp(this, 7));
-        LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        alp.setMargins(t.dp(this, 6), 0, 0, 0);
-        apiBtn.setOnClickListener(v -> showApiDialog());
-        titleRow.addView(apiBtn, alp);
-        topBar.addView(titleRow);
-
-        // Live status subtitle line (clean one-liner with colored dot)
-        tvSubStatus = t.label(this, "检测环境…", 13, t.text3, false);
-        tvSubStatus.setPadding(0, t.dp(this, 4), 0, 0);
-        topBar.addView(tvSubStatus);
-        root.addView(topBar);
-
-        // ===== Context pills (compact, single row) =====
-        LinearLayout pillRow = Ui.hbox(this);
-        pillRow.setPadding(t.dp(this, 20), 0, t.dp(this, 20), t.dp(this, 10));
-        tvPillEnv = t.label(this, "", 11, t.text3, false);
-        tvPillEnv.setBackground(t.pillBg(this, t.card));
-        tvPillEnv.setPadding(t.dp(this, 10), t.dp(this, 5), t.dp(this, 10), t.dp(this, 5));
-        tvPillVer = t.label(this, "", 11, t.text3, false);
-        tvPillVer.setBackground(t.pillBg(this, t.card));
-        tvPillVer.setPadding(t.dp(this, 10), t.dp(this, 5), t.dp(this, 10), t.dp(this, 5));
-        pillRow.addView(tvPillEnv);
-        LinearLayout.LayoutParams vlp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        vlp.setMargins(t.dp(this, 8), 0, 0, 0);
-        pillRow.addView(tvPillVer, vlp);
-        root.addView(pillRow);
-
-        // ===== Action area (only shows primary needed step — stays invisible when all good) =====
-        actionBox = Ui.vbox(this);
-        actionBox.setPadding(t.dp(this, 20), 0, t.dp(this, 20), t.dp(this, 6));
-        root.addView(actionBox);
-
-        // ===== Clean conversation stream (fills space) =====
-        logScroll = new ScrollView(this);
-        logBox = Ui.vbox(this);
-        logBox.setPadding(t.dp(this, 20), t.dp(this, 4), t.dp(this, 20), t.dp(this, 10));
-        logScroll.addView(logBox);
-        root.addView(logScroll, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
-
-        // ===== Bottom capsule input bar (iOS Messages style blue circle ↑) =====
-        LinearLayout inputBar = Ui.hbox(this);
-        GradientDrawable barBg = t.round(this, t.card, 999);
-        inputBar.setBackground(barBg);
-        inputBar.setPadding(t.dp(this, 6), t.dp(this, 5), t.dp(this, 5), t.dp(this, 5));
-        LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        barLp.setMargins(t.dp(this, 16), t.dp(this, 6), t.dp(this, 16), t.dp(this, 10));
-        root.addView(inputBar, barLp);
-
-        etPrompt = new EditText(this);
-        etPrompt.setHint("发消息，忙时直接插话…");
-        etPrompt.setHintTextColor(t.text3);
-        etPrompt.setTextColor(t.text1);
-        etPrompt.setTextSize(15);
-        etPrompt.setSingleLine(true);
-        etPrompt.setBackgroundColor(Color.TRANSPARENT);
-        etPrompt.setPadding(t.dp(this, 14), t.dp(this, 8), t.dp(this, 8), t.dp(this, 8));
-        etPrompt.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEND);
-        etPrompt.setOnEditorActionListener((v, id, ev) -> {
-            if (id == android.view.inputmethod.EditorInfo.IME_ACTION_SEND) { submit(); return true; }
-            return false;
-        });
-        inputBar.addView(etPrompt, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-
-        btnSend = t.label(this, "↑", 20, Color.WHITE, true);
-        btnSend.setGravity(Gravity.CENTER);
-        btnSend.setBackground(t.pillBg(this, t.accent));
-        LinearLayout.LayoutParams bsLp = new LinearLayout.LayoutParams(t.dp(this, 38), t.dp(this, 38));
-        btnSend.setOnClickListener(v -> submit());
-        inputBar.addView(btnSend, bsLp);
-
-        setContentView(root);
-        rebuildActionArea();
-        rebuildLog();
+        selectTab(currentTab, true);
+        SessionManager.get(this).addListener(this);
+        checkEnvAndConnect();
     }
 
-    private void rebuildActionArea() {
-        actionBox.removeAllViews();
-        btnActionMain = null;
-        if (!rootOk) {
-            TextView b = t.pillButton(this, isKsu() ? "在 KernelSU 中开启 Root 授权 ›" : "打开 Root 管理器授权 ›", t.accent, Color.WHITE);
-            b.setTextSize(14);
-            b.setPadding(t.dp(this, 18), t.dp(this, 13), t.dp(this, 18), t.dp(this, 13));
-            b.setOnClickListener(v -> openRootManager());
-            actionBox.addView(b);
-            TextView guide = t.label(this, isKsu()
-                    ? "KernelSU 无弹窗：点击上方按钮跳转后在列表打开本应用开关，返回自动识别。"
-                    : "授予 Root 权限后返回，将自动继续。", 12, t.text3, false);
-            guide.setPadding(t.dp(this, 4), t.dp(this, 8), 0, 0);
-            actionBox.addView(guide);
-        } else if (!envOk) {
-            btnActionMain = t.pillButton(this, "初始化运行环境（离线自动完成）", t.accent, Color.WHITE);
-            btnActionMain.setTextSize(14);
-            btnActionMain.setPadding(t.dp(this, 18), t.dp(this, 13), t.dp(this, 18), t.dp(this, 13));
-            btnActionMain.setOnClickListener(v -> startInit());
-            actionBox.addView(btnActionMain);
+    private void buildHeader() {
+        headerBar = Ui.hbox(this);
+        headerBar.setPadding(t.dp(this, 20), t.dp(this, 16), t.dp(this, 16), t.dp(this, 6));
+
+        tvTitle = t.label(this, tabTitle(currentTab), 30, t.text1, true);
+        headerBar.addView(tvTitle, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        darkBtn = circleAction(new ActionIcon(this, t.dark ? ActionIcon.SUN : ActionIcon.MOON), t.card, t.text1);
+        darkBtn.setOnClickListener(v -> toggleDarkNow());
+        headerBar.addView(darkBtn, marginLp(t.dp(this, 36), t.dp(this, 36), t.dp(this, 8)));
+
+        floatBtn = circleAction(new ActionIcon(this, ActionIcon.FLOAT), t.accentSoft, t.accent);
+        floatBtn.setOnClickListener(v -> toggleFloating());
+        headerBar.addView(floatBtn, marginLp(t.dp(this, 36), t.dp(this, 36), t.dp(this, 8)));
+
+        plusBtn = circleAction(new ActionIcon(this, ActionIcon.PLUS), t.accentSoft, t.accent);
+        plusBtn.setOnClickListener(v -> confirmNewSession());
+        headerBar.addView(plusBtn, marginLp(t.dp(this, 36), t.dp(this, 36), t.dp(this, 8)));
+
+        mainColumn.addView(headerBar);
+    }
+
+    private LinearLayout.LayoutParams marginLp(int w, int h, int left) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(w, h);
+        lp.setMargins(left, 0, 0, 0);
+        return lp;
+    }
+
+    private View circleAction(ActionIcon icon, int bgColor, int iconColor) {
+        FrameLayout wrap = new FrameLayout(this);
+        wrap.setBackground(t.pillBg(this, bgColor));
+        icon.setIconColor(iconColor);
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(t.dp(this, 20), t.dp(this, 20));
+        lp.gravity = Gravity.CENTER;
+        wrap.addView(icon, lp);
+        return wrap;
+    }
+
+    private void buildConnBadge() {
+        tvConnBadge = t.label(this, "正在检测环境…", 12.5f, t.text3, false);
+        tvConnBadge.setPadding(t.dp(this, 22), 0, t.dp(this, 22), t.dp(this, 8));
+        tvConnBadge.setSingleLine(true);
+        tvConnBadge.setEllipsize(TextUtils.TruncateAt.END);
+        mainColumn.addView(tvConnBadge);
+    }
+
+    private void buildPages() {
+        pageContainer = new FrameLayout(this);
+        mainColumn.addView(pageContainer, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+        buildTermPage();
+        buildHistoryPage();
+        buildSettingsSummaryPage();
+        pageContainer.addView(termPage);
+        pageContainer.addView(historyPage);
+        pageContainer.addView(settingsSummaryPage);
+    }
+
+    // ---------- Terminal page ----------
+    private void buildTermPage() {
+        termPage = new FrameLayout(this);
+        LinearLayout col = Ui.vbox(this);
+        col.setPadding(t.dp(this, 16), 0, t.dp(this, 16), 0);
+        termPage.addView(col);
+
+        LinearLayout termCard = Ui.vbox(this);
+        termCard.setBackground(t.round(this, 0xFF0C0E14, t.style.equals(Theme.MIUIX) ? 22 : 16));
+        termCard.setPadding(t.dp(this, 6), t.dp(this, 6), t.dp(this, 6), t.dp(this, 6));
+
+        termView = new TermView(this, SessionManager.get(this).term);
+        termView.setColors(0xFF0C0E14, 0xFFE8EAF0);
+        termView.setOnInteractionListener(new TermView.OnInteractionListener() {
+            @Override public void onTouchBackToTerminal() { if (termView != null) termView.snapToBottom(); }
+            @Override public void onUserScroll() {}
+            @Override public void onResized(int rows, int cols) {
+                SessionManager.get(MainActivity.this).setLayoutSize(rows, cols);
+            }
+        });
+        termView.setFontSizeSp(11.5f);
+        termCard.addView(termView, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+        col.addView(termCard, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        android.widget.HorizontalScrollView hsv = new android.widget.HorizontalScrollView(this);
+        hsv.setHorizontalScrollBarEnabled(false);
+        stripRow = Ui.hbox(this);
+        stripRow.setPadding(0, t.dp(this, 10), 0, t.dp(this, 2));
+        hsv.addView(stripRow);
+
+        addChip("Esc", () -> sendKeySafe("ESC"));
+        addChip("Tab", () -> sendKeySafe("TAB"));
+        addChip("切模式", () -> sendKeySafe("SHIFT_TAB"));
+        addChip("/", () -> { inputField.setText("/"); inputField.setSelection(1); inputField.requestFocus(); });
+        addChip("Ctrl+C", () -> sendKeySafe("CTRLC"));
+        addChip("中断", () -> { if (SessionManager.get(this).client != null) SessionManager.get(this).client.interrupt(); });
+        addChip("A−", () -> termView.setFontSizeSp(Math.max(8f, termView.getFontSizeSp() - 1)));
+        addChip("A＋", () -> termView.setFontSizeSp(Math.min(18f, termView.getFontSizeSp() + 1)));
+        addChip("↑", () -> sendKeySafe("UP"));
+        addChip("↓", () -> sendKeySafe("DOWN"));
+        addChip("斜杠命令", this::showQuickSlashMenu);
+        col.addView(hsv);
+
+        LinearLayout inBar = Ui.hbox(this);
+        inBar.setBackground(t.cardBg(this));
+        inBar.setPadding(t.dp(this, 14), t.dp(this, 5), t.dp(this, 5), t.dp(this, 5));
+
+        inputField = new EditText(this);
+        inputField.setHint("输入指令，或随时插话…");
+        inputField.setHintTextColor(t.text3);
+        inputField.setTextColor(t.text1);
+        inputField.setTextSize(15);
+        inputField.setSingleLine(true);
+        inputField.setBackgroundColor(Color.TRANSPARENT);
+        inputField.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEND);
+        inputField.setOnEditorActionListener((v, id, ev) -> {
+            if (id == android.view.inputmethod.EditorInfo.IME_ACTION_SEND) { submitInput(); return true; }
+            return false;
+        });
+        inBar.addView(inputField, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView sendBtn = t.label(this, "发送", 14, Color.WHITE, true);
+        sendBtn.setGravity(Gravity.CENTER);
+        sendBtn.setBackground(t.pillBg(this, t.accent));
+        sendBtn.setPadding(t.dp(this, 18), t.dp(this, 10), t.dp(this, 18), t.dp(this, 10));
+        sendBtn.setOnClickListener(v -> submitInput());
+        inBar.addView(sendBtn);
+
+        LinearLayout.LayoutParams ibLp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        ibLp.setMargins(0, t.dp(this, 8), 0, t.dp(this, 6));
+        col.addView(inBar, ibLp);
+
+        termPage.setPadding(0, 0, 0, t.style.equals(Theme.MIUIX) ? t.dp(this, 86) : t.dp(this, 58));
+    }
+
+    private void addChip(String label, Runnable action) {
+        TextView tv = t.label(this, label, 12.5f, t.text1, true);
+        tv.setGravity(Gravity.CENTER);
+        tv.setBackground(t.round(this, t.card, 10));
+        tv.setPadding(t.dp(this, 13), t.dp(this, 8), t.dp(this, 13), t.dp(this, 8));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(0, 0, t.dp(this, 7), 0);
+        stripRow.addView(tv, lp);
+        tv.setOnClickListener(v -> action.run());
+    }
+
+    private void sendKeySafe(String key) {
+        PtySessionClient c = SessionManager.get(this).client;
+        if (c != null) c.sendKey(key);
+    }
+
+    private void submitInput() {
+        String s = inputField.getText() != null ? inputField.getText().toString() : "";
+        if (s.isEmpty()) return;
+        inputField.setText("");
+        if (!ensureReady()) return;
+        SessionManager sm = SessionManager.get(this);
+        if (sm.client == null || !sm.client.isRunning()) {
+            sm.connect("default");
+            new Thread(() -> {
+                for (int i = 0; i < 40; i++) {
+                    try { Thread.sleep(250); } catch (Exception ignored) {}
+                    if (sm.client != null && sm.client.isRunning()) {
+                        try { Thread.sleep(1500); } catch (Exception ignored) {}
+                        sm.client.sendText(s + "\r");
+                        return;
+                    }
+                }
+            }).start();
+        } else {
+            sm.client.sendText(s);
+            if (termView != null) termView.snapToBottom();
         }
     }
 
-    private void startInit() {
-        if (btnActionMain != null) { btnActionMain.setEnabled(false); btnActionMain.setText("正在初始化环境…"); }
+    @Override public void requestFocusInputAndSend(String text) {
+        selectTab(0);
+        SessionManager sm = SessionManager.get(this);
+        if (sm.client == null || !sm.client.isRunning()) sm.connect("default");
+        sm.client.sendText(text);
+        if (termView != null) termView.snapToBottom();
+    }
+
+    // ---------- History page ----------
+    private void buildHistoryPage() {
+        historyPage = new FrameLayout(this);
+        ScrollView sv = new ScrollView(this);
+        LinearLayout col = Ui.vbox(this);
+        col.setPadding(t.dp(this, 16), 0, t.dp(this, 16), t.dp(this, 96));
+        sv.addView(col);
+        historyPage.addView(sv);
+
+        LinearLayout top = Ui.hbox(this);
+        top.setPadding(t.dp(this, 4), t.dp(this, 4), t.dp(this, 2), t.dp(this, 10));
+        historyStateLabel = t.label(this, "正在读取历史会话…", 13, t.text3, false);
+        top.addView(historyStateLabel, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        TextView refresh = t.label(this, "刷新", 13, t.accent, true);
+        refresh.setPadding(t.dp(this, 10), t.dp(this, 6), t.dp(this, 6), t.dp(this, 6));
+        refresh.setOnClickListener(v -> loadHistoryNow());
+        top.addView(refresh);
+        col.addView(top);
+
+        historyListBox = Ui.vbox(this);
+        col.addView(historyListBox);
+        historyPage.setVisibility(View.GONE);
+    }
+
+    private void loadHistoryNow() {
+        historyStateLabel.setText("正在读取历史记录…");
+        if (!ensureReady()) return;
+        SessionManager.get(this).requestHistory();
+    }
+
+    private void renderHistory(String json) {
+        historyListBox.removeAllViews();
+        try {
+            JSONArray arr = new JSONArray(json);
+            historyStateLabel.setText("共 " + arr.length() + " 个历史对话 · 点击恢复上下文");
+            if (arr.length() == 0) {
+                TextView empty = t.label(this, "还没有历史对话。回到终端发一句指令，它就会出现在这里。", 14, t.text3, false);
+                empty.setPadding(t.dp(this, 16), t.dp(this, 28), t.dp(this, 16), t.dp(this, 28));
+                empty.setGravity(Gravity.CENTER);
+                empty.setBackground(t.cardBg(this));
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                lp.setMargins(0, t.dp(this, 12), 0, 0);
+                historyListBox.addView(empty, lp);
+                return;
+            }
+            LinearLayout card = Ui.vbox(this);
+            card.setBackground(t.cardBg(this));
+            for (int i = 0; i < arr.length(); i++) {
+                final JSONObject o = arr.getJSONObject(i);
+                final String sid = o.optString("session_id");
+                String title = o.optString("title", "会话");
+                long ts = o.optLong("ts", 0);
+                String when = new SimpleDateFormat("MM-dd HH:mm", Locale.CHINA).format(new Date(ts));
+                String sub = when + (o.optBoolean("running", false) ? "  ·  进行中" : "") + "  ·  " + sid.substring(0, Math.min(8, sid.length()));
+
+                LinearLayout row = Ui.hbox(this);
+                row.setPadding(t.dp(this, 16), t.dp(this, 13), t.dp(this, 14), t.dp(this, 13));
+                LinearLayout texts = Ui.vbox(this);
+                TextView tt = t.label(this, title, 15, t.text1, false);
+                tt.setMaxLines(2);
+                tt.setEllipsize(TextUtils.TruncateAt.END);
+                texts.addView(tt);
+                TextView st = t.label(this, sub, 12, t.text3, false);
+                st.setPadding(0, t.dp(this, 3), 0, 0);
+                texts.addView(st);
+                row.addView(texts, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+                row.addView(t.label(this, "›", 20, t.text3, false));
+
+                row.setOnClickListener(v -> resumeFromHistory(sid));
+                card.addView(row);
+                if (i < arr.length() - 1) {
+                    View div = new View(this);
+                    div.setBackgroundColor(t.divider);
+                    LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, t.dp(this, 1));
+                    dlp.setMargins(t.dp(this, 16), 0, 0, 0);
+                    card.addView(div, dlp);
+                }
+            }
+            historyListBox.addView(card);
+        } catch (Exception e) {
+            historyStateLabel.setText("解析历史失败：" + e.getMessage());
+        }
+    }
+
+    private void resumeFromHistory(String sid) {
+        if (!ensureReady()) return;
+        SessionManager sm = SessionManager.get(this);
+        if (sm.client == null || !sm.client.isRunning()) sm.connect("default");
         new Thread(() -> {
-            try {
-                EnvironmentManager.deployAssets(this, msg -> runOnUiThread(() -> tvSubStatus.setText(msg)));
-                refreshEnv();
-            } catch (Exception e) {
-                runOnUiThread(() -> {
-                    tvSubStatus.setText("初始化失败：" + e.getMessage());
-                    Toast.makeText(this, "初始化失败: " + e.getMessage(), Toast.LENGTH_LONG).show();
-                    rebuildActionArea();
-                });
+            for (int k = 0; k < 30; k++) {
+                try { Thread.sleep(150); } catch (Exception ignored) {}
+                if (sm.client != null && sm.client.isRunning()) {
+                    try { Thread.sleep(600); } catch (Exception ignored) {}
+                    sm.resumeSession(sid);
+                    handler.post(() -> {
+                        selectTab(0);
+                        Toast.makeText(this, "已恢复历史对话", Toast.LENGTH_SHORT).show();
+                    });
+                    return;
+                }
             }
         }).start();
     }
 
-    private void submit() {
-        String text = etPrompt.getText() != null ? etPrompt.getText().toString().trim() : "";
-        if (text.isEmpty()) return;
-        etPrompt.setText("");
-        if (!rootOk) {
-            Toast.makeText(this, "请先授予 Root 权限", Toast.LENGTH_SHORT).show();
+    // ---------- Settings summary page ----------
+    private void buildSettingsSummaryPage() {
+        settingsSummaryPage = new FrameLayout(this);
+        ScrollView sv = new ScrollView(this);
+        LinearLayout col = Ui.vbox(this);
+        col.setPadding(t.dp(this, 16), t.dp(this, 2), t.dp(this, 16), t.dp(this, 96));
+        sv.addView(col);
+        settingsSummaryPage.addView(sv);
+
+        LinearLayout skinCard = Ui.vbox(this);
+        skinCard.setBackground(t.cardBg(this));
+        LinearLayout skIn = Ui.vbox(this);
+        skIn.setPadding(t.dp(this, 18), t.dp(this, 16), t.dp(this, 18), t.dp(this, 16));
+        skIn.addView(t.label(this, "界面风格", 13, t.text3, false));
+        LinearLayout skinRow = Ui.hbox(this);
+        LinearLayout.LayoutParams srLp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        srLp.setMargins(0, t.dp(this, 10), 0, 0);
+
+        LinearLayout bIos = styleOption("iOS 原生风", "分组白卡 · 底栏 Tab · 系统蓝", t.style.equals(Theme.IOS), () -> {
+            Theme.setStyle(this, Theme.IOS, t.dark); onSkinChanged();
+        });
+        LinearLayout bMi = styleOption("Miuix 澎湃风", "大圆角卡片 · 悬浮胶囊 Dock · 澎湃蓝", t.style.equals(Theme.MIUIX), () -> {
+            Theme.setStyle(this, Theme.MIUIX, t.dark); onSkinChanged();
+        });
+        LinearLayout.LayoutParams b1lp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        LinearLayout.LayoutParams b2lp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        b2lp.setMargins(t.dp(this, 10), 0, 0, 0);
+        skinRow.addView(bIos, b1lp);
+        skinRow.addView(bMi, b2lp);
+        skIn.addView(skinRow, srLp);
+        skinCard.addView(skIn);
+        col.addView(skinCard);
+
+        LinearLayout darkCard = Ui.vbox(this);
+        darkCard.setBackground(t.cardBg(this));
+        LinearLayout.LayoutParams dcLp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        dcLp.setMargins(0, t.dp(this, 12), 0, 0);
+        darkCard.addView(t.switchRow(this, "深色模式", "立即切换浅色 / 深色", t.dark, this::toggleDarkNow));
+        col.addView(darkCard, dcLp);
+
+        LinearLayout actionsCard = Ui.vbox(this);
+        actionsCard.setBackground(t.cardBg(this));
+        LinearLayout.LayoutParams acLp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        acLp.setMargins(0, t.dp(this, 12), 0, 0);
+        col.addView(actionsCard, acLp);
+        addEntry(actionsCard, "命令与功能控制台", "所有斜杠命令中文按钮、版本更新、记忆编辑", () -> new SettingsPanel(this).show());
+        addEntry(actionsCard, "模型接口与密钥", "填写 BASE_URL / Key，自动拉取模型列表", () -> new SettingsPanel(this).showApiDialog());
+        addEntry(actionsCard, "开启全新对话", "保留历史，开始新会话", this::confirmNewSession);
+        settingsSummaryPage.setVisibility(View.GONE);
+    }
+
+    private LinearLayout styleOption(String title, String sub, boolean selected, Runnable onClick) {
+        LinearLayout box = Ui.vbox(this);
+        TextView a = t.label(this, title, 15, selected ? t.accent : t.text1, true);
+        TextView b = t.label(this, sub, 11.5f, t.text3, false);
+        b.setPadding(0, t.dp(this, 3), 0, 0);
+        box.addView(a);
+        box.addView(b);
+        box.setPadding(t.dp(this, 12), t.dp(this, 12), t.dp(this, 12), t.dp(this, 12));
+        if (selected) {
+            android.graphics.drawable.GradientDrawable g = t.round(this, t.accentSoft, t.style.equals(Theme.MIUIX) ? 18 : 12);
+            g.setStroke(t.dp(this, 1.5f), t.accent);
+            box.setBackground(g);
+        } else {
+            box.setBackground(t.round(this, t.cardSoft, t.style.equals(Theme.MIUIX) ? 18 : 12));
+        }
+        box.setOnClickListener(v -> onClick.run());
+        return box;
+    }
+
+    private void addEntry(LinearLayout parent, String title, String sub, Runnable click) {
+        LinearLayout row = Ui.hbox(this);
+        row.setPadding(t.dp(this, 16), t.dp(this, 13), t.dp(this, 16), t.dp(this, 13));
+        LinearLayout col = Ui.vbox(this);
+        col.addView(t.label(this, title, 15, t.text1, false));
+        TextView s = t.label(this, sub, 12, t.text3, false);
+        s.setPadding(0, t.dp(this, 2), 0, 0);
+        col.addView(s);
+        row.addView(col, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        row.addView(t.label(this, "›", 20, t.text3, false));
+        parent.addView(row);
+        row.setOnClickListener(v -> click.run());
+        View div = new View(this);
+        div.setBackgroundColor(t.divider);
+        parent.addView(div, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, t.dp(this, 1)));
+    }
+
+    // ==================== Bottom Navigation ====================
+    private void buildBottomNav() {
+        bottomNavWrap = new FrameLayout(this);
+        navBar = Ui.hbox(this);
+        boolean miuix = t.style.equals(Theme.MIUIX);
+        if (miuix) {
+            navBar.setBackground(t.round(this, t.navBg, 30));
+            navBar.setElevation(t.dp(this, 8));
+            navBar.setPadding(t.dp(this, 10), t.dp(this, 6), t.dp(this, 10), t.dp(this, 6));
+            FrameLayout.LayoutParams nlp = new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            nlp.setMargins(t.dp(this, 24), t.dp(this, 6), t.dp(this, 24), t.dp(this, 12));
+            bottomNavWrap.addView(navBar, nlp);
+        } else {
+            navBar.setBackgroundColor(t.navBg);
+            navBar.setPadding(0, t.dp(this, 6), 0, t.dp(this, 4));
+            View hair = new View(this);
+            hair.setBackgroundColor(t.divider);
+            FrameLayout.LayoutParams hlp = new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, t.dp(this, 1));
+            hlp.gravity = Gravity.TOP;
+            bottomNavWrap.addView(hair, hlp);
+            bottomNavWrap.addView(navBar);
+        }
+
+        String[] titles = {"终端", "历史", "设置"};
+        for (int i = 0; i < 3; i++) {
+            final int idx = i;
+            LinearLayout item = Ui.vbox(this);
+            item.setGravity(Gravity.CENTER);
+            item.setMinimumHeight(t.dp(this, 50));
+            tabIcons[i] = new TabIcon(this, i);
+            tabLabels[i] = t.label(this, titles[i], 11.5f, t.text3, false);
+            tabLabels[i].setGravity(Gravity.CENTER);
+            item.addView(tabIcons[i], new LinearLayout.LayoutParams(t.dp(this, 24), t.dp(this, 24)));
+            LinearLayout.LayoutParams tlLp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            tlLp.setMargins(0, t.dp(this, 2), 0, 0);
+            item.addView(tabLabels[i], tlLp);
+            item.setOnClickListener(v -> selectTab(idx));
+            navBar.addView(item, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        }
+
+        FrameLayout.LayoutParams nlp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        nlp.gravity = Gravity.BOTTOM;
+        bottomNavWrap.setLayoutParams(nlp);
+        rootFrame.addView(bottomNavWrap);
+    }
+
+    private String tabTitle(int idx) {
+        return idx == 1 ? "历史对话" : (idx == 2 ? "设置与功能" : "终端");
+    }
+
+    private void selectTab(int idx) { selectTab(idx, false); }
+
+    private void selectTab(int idx, boolean first) {
+        currentTab = idx;
+        termPage.setVisibility(idx == 0 ? View.VISIBLE : View.GONE);
+        historyPage.setVisibility(idx == 1 ? View.VISIBLE : View.GONE);
+        settingsSummaryPage.setVisibility(idx == 2 ? View.VISIBLE : View.GONE);
+        plusBtn.setVisibility(idx == 0 ? View.VISIBLE : View.GONE);
+        tvTitle.setText(tabTitle(idx));
+        if (idx == 1) loadHistoryNow();
+        for (int i = 0; i < 3; i++) {
+            int col = i == idx ? t.accent : t.text3;
+            tabIcons[i].setIconColor(col);
+            tabLabels[i].setTextColor(col);
+            tabLabels[i].setTypeface(Typeface.create("sans-serif", i == idx ? Typeface.BOLD : Typeface.NORMAL));
+        }
+        if (idx == 0) handler.postDelayed(() -> { if (termView != null) termView.invalidate(); }, 60);
+    }
+
+    private void toggleDarkNow() {
+        Theme.setStyle(this, t.style, !t.dark);
+        onSkinChanged();
+    }
+
+    @Override public void onSkinChanged() {
+        SessionManager.get(this).removeListener(this);
+        buildUI();
+    }
+
+    private void confirmNewSession() {
+        new AlertDialog.Builder(this).setTitle("开启新对话")
+                .setMessage("当前对话会保留在「历史」里，可随时恢复。确认开启新对话？")
+                .setPositiveButton("新对话", (d, w) -> {
+                    selectTab(0);
+                    if (ensureReady()) SessionManager.get(this).newSession();
+                }).setNegativeButton("取消", null).show();
+    }
+
+    private void showQuickSlashMenu() {
+        String[] items = {"压缩上下文 (/compact)", "上下文用量 (/context)", "用量统计 (/usage)", "模型管理 (/model)", "计划模式 (/plan)", "代码审查 (/code-review)", "MCP 状态 (/mcp)"};
+        String[] raw = {"/compact", "/context", "/usage", "/model", "/plan", "/code-review", "/mcp"};
+        new AlertDialog.Builder(this).setTitle("常用斜杠命令").setItems(items, (d, which) -> {
+            PtySessionClient c = SessionManager.get(this).client;
+            if (c != null) { c.sendText(raw[which]); if (termView != null) termView.snapToBottom(); }
+        }).show();
+    }
+
+    private void toggleFloating() {
+        if (!Settings.canDrawOverlays(this) && rootOk) {
+            new Thread(() -> RootBridge.su("appops set " + getPackageName() + " SYSTEM_ALERT_WINDOW allow", 10)).start();
+        }
+        if (!Settings.canDrawOverlays(this)) {
+            try {
+                startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName())));
+                Toast.makeText(this, "请授予悬浮窗权限后再点按钮", Toast.LENGTH_LONG).show();
+            } catch (Exception e) {
+                Toast.makeText(this, "请手动允许悬浮窗权限", Toast.LENGTH_SHORT).show();
+            }
             return;
         }
-        if (!envOk) {
-            Toast.makeText(this, "请先初始化运行环境", Toast.LENGTH_SHORT).show();
-            return;
+        try {
+            startService(new Intent(this, OverlayService.class));
+            Toast.makeText(this, "悬浮窗已开启，可切到任意 App 查看进度/插话", Toast.LENGTH_SHORT).show();
+        } catch (Exception e) {
+            Toast.makeText(this, "启动悬浮窗失败：" + e.getMessage(), Toast.LENGTH_SHORT).show();
         }
+    }
+
+    // ==================== Root / Environment ====================
+    private void checkEnvAndConnect() {
+        tvConnBadge.setText("正在检测 Root 与环境…");
         new Thread(() -> {
-            RootBridge.ensureRootd(this);
-            runOnUiThread(() -> {
-                SessionHub.sendOrInterrupt(this, text);
-                showOverlayQuietly();
+            boolean rOk = RootBridge.hasRoot();
+            boolean eOk = rOk && RootBridge.isInitialized();
+            handler.post(() -> {
+                rootOk = rOk; envOk = eOk;
+                if (!rOk) {
+                    tvConnBadge.setText("● 未授予 Root · 点击前往 KernelSU 开启授权");
+                    tvConnBadge.setTextColor(0xFFEB4335);
+                    tvConnBadge.setOnClickListener(v -> openKsu());
+                    showPrompt("需要 KernelSU Root 权限",
+                            "KernelSU 无弹窗：请在超级用户列表找到「手机 Claude Agent」打开开关。\n打开后请从后台彻底划掉本 App 再重新打开。",
+                            "前往 KernelSU", this::openKsu);
+                } else if (!eOk) {
+                    tvConnBadge.setText("● Root 已就绪 · 点击初始化离线运行环境");
+                    tvConnBadge.setTextColor(t.accent);
+                    tvConnBadge.setOnClickListener(v -> doInit());
+                    showPrompt("初始化运行环境",
+                            "首次使用需离线解压内置 Linux 与 Claude 引擎（约 15–30 秒，无需联网）。",
+                            "立即初始化", this::doInit);
+                } else {
+                    tvConnBadge.setText("● Root 已授权 · 终端就绪");
+                    tvConnBadge.setTextColor(t.accent);
+                    tvConnBadge.setOnClickListener(null);
+                    hidePrompt();
+                    SessionManager.get(this).connect("default");
+                }
             });
         }).start();
     }
 
-    private void openOverlay() {
-        if (!Settings.canDrawOverlays(this)) {
-            if (rootOk) RootBridge.su("appops set " + getPackageName() + " SYSTEM_ALERT_WINDOW allow", 8);
+    private boolean ensureReady() {
+        if (!rootOk || !envOk) {
+            checkEnvAndConnect();
+            Toast.makeText(this, rootOk ? "正在准备环境…" : "请先授予 Root 权限", Toast.LENGTH_SHORT).show();
+            return false;
         }
-        if (Settings.canDrawOverlays(this)) {
-            showOverlayQuietly();
-            Toast.makeText(this, "悬浮窗已开启（收起态只显示当前一步，点它展开插话）", Toast.LENGTH_SHORT).show();
-        } else {
+        return true;
+    }
+
+    private void doInit() {
+        if (initializing) return;
+        initializing = true;
+        showPrompt("正在初始化环境…", "准备中…", null, null);
+        new Thread(() -> {
             try {
-                startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName())));
+                RootBridge.ensureOfflineEnvironment(this, msg -> handler.post(() -> showPrompt("正在初始化环境…", msg, null, null)));
+                handler.post(() -> { initializing = false; checkEnvAndConnect(); });
             } catch (Exception e) {
-                Toast.makeText(this, "请授予悬浮窗权限", Toast.LENGTH_LONG).show();
+                handler.post(() -> { initializing = false; showPrompt("初始化失败", e.getMessage(), "重试", this::doInit); });
             }
-        }
+        }).start();
     }
 
-    private void showOverlayQuietly() {
-        try { startService(new Intent(this, OverlayService.class)); } catch (Exception ignored) {}
-    }
-
-    // ================= Settings Sheet (skin switcher, API, version) =================
-    private void showCommandPanel() {
-        new CommandPanel(new CommandPanel.Host() {
-            @Override public android.app.Activity activity() { return MainActivity.this; }
-            @Override public void onConfigChanged(String b, String k, String m, String p) {}
-        }).show();
-    }
-
-    private void showApiDialog() {
+    private void showPrompt(String title, String desc, String btnText, Runnable onBtn) {
+        if (termPage == null) return;
+        hidePrompt();
         LinearLayout box = Ui.vbox(this);
-        box.setBackgroundColor(t.card);
-        box.setPadding(t.dp(this, 20), t.dp(this, 14), t.dp(this, 20), t.dp(this, 10));
-
-        final EditText etBase = t.input(this, "BASE_URL (例如 https://api.example.com)");
-        etBase.setText(SessionHub.prefs(this).getString("api_base_url", ""));
-        final EditText etKey = t.input(this, "API Key / Token");
-        etKey.setText(SessionHub.prefs(this).getString("api_key", ""));
-        final EditText etModel = t.input(this, "模型名称 (或点击下方自动拉取)");
-        etModel.setText(SessionHub.prefs(this).getString("api_model", ""));
-        final EditText etProxy = t.input(this, "代理 (可选，如 http://127.0.0.1:7890)");
-        etProxy.setText(SessionHub.prefs(this).getString("proxy_url", ""));
-        for (EditText e : new EditText[]{etBase, etKey, etModel, etProxy}) {
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-            lp.setMargins(0, t.dp(this, 8), 0, 0);
-            box.addView(e, lp);
+        box.setGravity(Gravity.CENTER);
+        box.setBackgroundColor(0xE60A0C12);
+        box.setPadding(t.dp(this, 32), t.dp(this, 30), t.dp(this, 32), t.dp(this, 30));
+        TextView tt = t.label(this, title, 21, Color.WHITE, true);
+        tt.setGravity(Gravity.CENTER);
+        box.addView(tt);
+        TextView dd = t.label(this, desc, 14, 0xFFB8BECE, false);
+        dd.setGravity(Gravity.CENTER);
+        dd.setPadding(0, t.dp(this, 12), 0, t.dp(this, 22));
+        box.addView(dd);
+        if (btnText != null) {
+            TextView b = t.label(this, btnText, 15, Color.WHITE, true);
+            b.setGravity(Gravity.CENTER);
+            b.setBackground(t.pillBg(this, t.accent));
+            b.setPadding(t.dp(this, 28), t.dp(this, 12), t.dp(this, 28), t.dp(this, 12));
+            b.setOnClickListener(v -> onBtn.run());
+            box.addView(b);
         }
-
-        final TextView btnPull = t.pillButton(this, "从 BASE_URL 自动拉取可用模型", t.cardSoft, t.accent);
-        final TextView statusTxt = t.label(this, "", 11.5f, t.text3, false);
-        statusTxt.setPadding(0, t.dp(this, 8), 0, 0);
-        LinearLayout.LayoutParams pullLp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        pullLp.setMargins(0, t.dp(this, 12), 0, 0);
-        box.addView(btnPull, pullLp);
-        box.addView(statusTxt);
-
-        final AlertDialog[] dlgRef = new AlertDialog[1];
-        btnPull.setOnClickListener(v -> {
-            String b = etBase.getText().toString().trim();
-            String k = etKey.getText().toString().trim();
-            if (b.isEmpty()) { statusTxt.setText("请先填写 BASE_URL"); return; }
-            btnPull.setEnabled(false);
-            statusTxt.setText("正在拉取模型列表…");
-            statusTxt.setTextColor(t.accent);
-            new Thread(() -> {
-                try {
-                    List<String> models = ModelsFetcher.fetchModels(b, k);
-                    runOnUiThread(() -> {
-                        btnPull.setEnabled(true);
-                        statusTxt.setText("拉取成功，共 " + models.size() + " 个模型，点击即可选择");
-                        // Show picker dialog
-                        ScrollView msv = new ScrollView(this);
-                        LinearLayout mlist = Ui.vbox(this);
-                        msv.addView(mlist);
-                        AlertDialog md = new AlertDialog.Builder(this).setTitle("选择模型").setView(msv).setNegativeButton("返回", null).create();
-                        for (String m : models) {
-                            TextView item = t.label(this, m, 14, t.text1, false);
-                            item.setPadding(t.dp(this, 14), t.dp(this, 12), t.dp(this, 14), t.dp(this, 12));
-                            item.setOnClickListener(iv -> {
-                                etModel.setText(m);
-                                md.dismiss();
-                            });
-                            mlist.addView(item);
-                        }
-                        md.show();
-                    });
-                } catch (Exception ex) {
-                    runOnUiThread(() -> {
-                        btnPull.setEnabled(true);
-                        statusTxt.setText("拉取失败：" + ex.getMessage());
-                        statusTxt.setTextColor(0xFFE53935);
-                    });
-                }
-            }).start();
-        });
-
-        dlgRef[0] = new AlertDialog.Builder(this)
-                .setTitle("模型接口设置")
-                .setView(box)
-                .setPositiveButton("保存", (d, w) -> {
-                    SessionHub.prefs(this).edit()
-                            .putString("active_profile", "自定义 API 中转")
-                            .putString("api_base_url", etBase.getText().toString().trim())
-                            .putString("api_key", etKey.getText().toString().trim())
-                            .putString("api_model", etModel.getText().toString().trim())
-                            .putString("proxy_url", etProxy.getText().toString().trim())
-                            .apply();
-                    Toast.makeText(this, "接口已保存（下次启动会话生效）", Toast.LENGTH_SHORT).show();
-                })
-                .setNegativeButton("取消", null)
-                .create();
-        dlgRef[0].show();
+        ((FrameLayout) termPage).addView(box, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        promptOverlay = box;
     }
 
-    private void showSettingsSheet() {
-        ScrollView sv = new ScrollView(this);
-        Theme st = Theme.get(this);
-        LinearLayout box = Ui.vbox(this);
-        box.setBackgroundColor(st.bg);
-        box.setPadding(st.dp(this, 20), st.dp(this, 16), st.dp(this, 20), st.dp(this, 20));
-        sv.addView(box);
-
-        // --- 外观分组 ---
-        box.addView(st.label(this, "外观风格", 13, st.text3, false));
-        LinearLayout seg = Ui.hbox(this);
-        seg.setBackground(st.round(this, st.cardSoft, 12));
-        seg.setPadding(st.dp(this, 3), st.dp(this, 3), st.dp(this, 3), st.dp(this, 3));
-        TextView segIos = st.label(this, "iOS 风", 13, st.style.equals(Theme.IOS) ? st.text1 : st.text3, true);
-        TextView segMiuix = st.label(this, "Miuix 风", 13, st.style.equals(Theme.MIUIX) ? st.text1 : st.text3, true);
-        segIos.setGravity(Gravity.CENTER);
-        segMiuix.setGravity(Gravity.CENTER);
-        segIos.setPadding(0, st.dp(this, 8), 0, st.dp(this, 8));
-        segMiuix.setPadding(0, st.dp(this, 8), 0, st.dp(this, 8));
-        LinearLayout.LayoutParams slp1 = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-        LinearLayout.LayoutParams slp2 = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-        slp2.setMargins(st.dp(this, 2), 0, 0, 0);
-        if (st.style.equals(Theme.IOS)) segIos.setBackground(st.round(this, st.card, 10));
-        else segMiuix.setBackground(st.round(this, st.card, 10));
-        seg.addView(segIos, slp1);
-        seg.addView(segMiuix, slp2);
-        LinearLayout.LayoutParams segLp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        segLp.setMargins(0, st.dp(this, 8), 0, 0);
-        box.addView(seg, segLp);
-
-        TextView toggleDark = st.pillButton(this, st.dark ? "当前：深色模式（点击切浅色）" : "当前：浅色模式（点击切深色）", st.card, st.text1);
-        LinearLayout.LayoutParams dmLp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        dmLp.setMargins(0, st.dp(this, 10), 0, 0);
-        box.addView(toggleDark, dmLp);
-
-        // --- 模型接入分组 (inset grouped list like iOS Settings / Miuix) ---
-        LinearLayout apiCard = Ui.vbox(this);
-        apiCard.setBackground(st.cardBg(this));
-        apiCard.setPadding(st.dp(this, 16), st.dp(this, 14), st.dp(this, 16), st.dp(this, 14));
-        LinearLayout.LayoutParams apiLp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        apiLp.setMargins(0, st.dp(this, 20), 0, 0);
-        box.addView(apiCard, apiLp);
-
-        apiCard.addView(st.label(this, "模型接入 (留空则走官方默认)", 14, st.text1, true));
-        EditText etBase = st.input(this, "BASE_URL（中转站地址）");
-        etBase.setText(SessionHub.prefs(this).getString("api_base_url", ""));
-        EditText etKey = st.input(this, "API Key / Token");
-        etKey.setText(SessionHub.prefs(this).getString("api_key", ""));
-        EditText etModel = st.input(this, "模型名（如 claude-sonnet-5-6）");
-        etModel.setText(SessionHub.prefs(this).getString("api_model", ""));
-        EditText etProxy = st.input(this, "代理（选填，如 http://127.0.0.1:7890）");
-        etProxy.setText(SessionHub.prefs(this).getString("proxy_url", ""));
-        for (EditText e : new EditText[]{etBase, etKey, etModel, etProxy}) {
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-            lp.setMargins(0, st.dp(this, 8), 0, 0);
-            apiCard.addView(e, lp);
-        }
-
-        // --- 版本更新分组 ---
-        LinearLayout verCard = Ui.vbox(this);
-        verCard.setBackground(st.cardBg(this));
-        verCard.setPadding(st.dp(this, 16), st.dp(this, 14), st.dp(this, 16), st.dp(this, 14));
-        LinearLayout.LayoutParams verLp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        verLp.setMargins(0, st.dp(this, 14), 0, 0);
-        box.addView(verCard, verLp);
-        verCard.addView(st.label(this, "Claude 版本更新与回滚", 14, st.text1, true));
-        EditText etVer = st.input(this, "stable / latest / 版本号 (如 2.1.352)");
-        etVer.setText("stable");
-        LinearLayout.LayoutParams evLp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        evLp.setMargins(0, st.dp(this, 10), 0, 0);
-        verCard.addView(etVer, evLp);
-
-        LinearLayout vRow = Ui.hbox(this);
-        TextView bUp = st.pillButton(this, "检查更新", st.accent, Color.WHITE);
-        TextView bRb = st.pillButton(this, "回滚上一版", st.cardSoft, st.text1);
-        vRow.addView(bUp);
-        LinearLayout.LayoutParams rbLp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        rbLp.setMargins(st.dp(this, 10), 0, 0, 0);
-        vRow.addView(bRb, rbLp);
-        LinearLayout.LayoutParams vrLp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        vrLp.setMargins(0, st.dp(this, 10), 0, 0);
-        verCard.addView(vRow, vrLp);
-        TextView verMsg = st.label(this, "", 12, st.text3, false);
-        verCard.addView(verMsg);
-
-        AlertDialog dlg = new AlertDialog.Builder(this)
-                .setView(sv)
-                .setPositiveButton("保存", (d, w) -> {
-                    String base = etBase.getText().toString().trim();
-                    SessionHub.prefs(this).edit()
-                            .putString("active_profile", base.isEmpty() ? "官方订阅/登录" : "自定义 API 中转")
-                            .putString("api_base_url", base)
-                            .putString("api_key", etKey.getText().toString().trim())
-                            .putString("api_model", etModel.getText().toString().trim())
-                            .putString("proxy_url", etProxy.getText().toString().trim())
-                            .apply();
-                    Toast.makeText(this, "已保存", Toast.LENGTH_SHORT).show();
-                })
-                .setNegativeButton("取消", null)
-                .create();
-
-        segIos.setOnClickListener(v -> {
-            Theme.setStyle(this, Theme.IOS, st.dark);
-            dlg.dismiss();
-            buildUI();
-        });
-        segMiuix.setOnClickListener(v -> {
-            Theme.setStyle(this, Theme.MIUIX, st.dark);
-            dlg.dismiss();
-            buildUI();
-        });
-        toggleDark.setOnClickListener(v -> {
-            Theme.setStyle(this, st.style, !st.dark);
-            dlg.dismiss();
-            buildUI();
-        });
-
-        bUp.setOnClickListener(v -> {
-            String target = etVer.getText().toString().trim().isEmpty() ? "stable" : etVer.getText().toString().trim();
-            bUp.setEnabled(false);
-            new Thread(() -> {
-                try {
-                    VersionManager.updateClaude(target, m -> runOnUiThread(() -> { verMsg.setText(m); verMsg.setTextColor(st.accent); }));
-                    refreshEnv();
-                } catch (Exception ex) {
-                    runOnUiThread(() -> { verMsg.setText("失败: " + ex.getMessage()); verMsg.setTextColor(0xFFE53935); });
-                } finally {
-                    runOnUiThread(() -> bUp.setEnabled(true));
-                }
-            }).start();
-        });
-        bRb.setOnClickListener(v -> {
-            new Thread(() -> {
-                try {
-                    VersionManager.rollbackClaude(m -> runOnUiThread(() -> verMsg.setText(m)));
-                    refreshEnv();
-                } catch (Exception ex) {
-                    runOnUiThread(() -> verMsg.setText("回滚失败: " + ex.getMessage()));
-                }
-            }).start();
-        });
-
-        dlg.show();
+    private void hidePrompt() {
+        if (promptOverlay != null && promptOverlay.getParent() != null)
+            ((ViewGroup) promptOverlay.getParent()).removeView(promptOverlay);
+        promptOverlay = null;
     }
 
-    private boolean isKsu() {
-        try { getPackageManager().getPackageInfo("me.weishu.kernelsu", 0); return true; }
-        catch (Exception ignored) { return false; }
-    }
-
-    private void openRootManager() {
+    private void openKsu() {
         Intent i = getPackageManager().getLaunchIntentForPackage("me.weishu.kernelsu");
         if (i == null) i = getPackageManager().getLaunchIntentForPackage("com.rifsxd.ksunext");
         if (i == null) i = getPackageManager().getLaunchIntentForPackage("com.topjohnwu.magisk");
         if (i != null) startActivity(i);
-        else Toast.makeText(this, "请手动打开 Root 管理器授予权限", Toast.LENGTH_SHORT).show();
+        else Toast.makeText(this, "请手动打开 Root 管理器", Toast.LENGTH_SHORT).show();
     }
 
-    @Override
-    protected void onResume() {
+    // ==================== Session callbacks ====================
+    @Override public void onTermUpdated(TerminalEmulator term) {
+        if (termView != null && currentTab == 0) termView.invalidate();
+    }
+    @Override public void onConnectionChanged(boolean connected) {
+        handler.post(() -> {
+            if (tvConnBadge == null) return;
+            if (connected) {
+                tvConnBadge.setText("● 运行中 · 官方 Claude Code 终端");
+                tvConnBadge.setTextColor(t.accent);
+                tvConnBadge.setOnClickListener(null);
+            } else if (envOk) {
+                tvConnBadge.setText("○ 连接已断开 · 点此重新连接");
+                tvConnBadge.setTextColor(t.text3);
+                tvConnBadge.setOnClickListener(v -> checkEnvAndConnect());
+            }
+        });
+    }
+    @Override public void onHistoryReady(String json) { handler.post(() -> renderHistory(json)); }
+    @Override public void onSessionMeta(String key, String resumeId) {}
+    @Override public void onStatusHint(String text) {}
+
+    @Override protected void onResume() {
         super.onResume();
-        refreshEnv();
-    }
-
-    private void refreshEnv() {
         new Thread(() -> {
-            boolean rOk = RootBridge.hasRoot();
-            boolean eOk = rOk && EnvironmentManager.isInitialized();
-            String ver = rOk ? VersionManager.getLocalVersion() : "—";
-            runOnUiThread(() -> {
-                boolean changed = rOk != rootOk || eOk != envOk;
-                rootOk = rOk;
-                envOk = eOk;
-                tvPillEnv.setText(envOk ? "环境已就绪" : (rootOk ? "待初始化" : "未授权 Root"));
-                tvPillVer.setText(eOk ? "Claude " + ver.replace(" (Claude Code)", "") : "Claude —");
-                if (!SessionHub.getStatusLabel().contains("运行")) {
-                    tvSubStatus.setText(eOk ? "就绪 · 输入指令即可开始操控手机" : (rootOk ? "Root 已就绪，还差一步初始化" : "需要 Root 权限"));
-                }
-                if (changed) rebuildActionArea();
-            });
+            boolean r = RootBridge.hasRoot();
+            if (r != rootOk) handler.post(this::checkEnvAndConnect);
         }).start();
     }
 
-    private void rebuildLog() {
-        logBox.removeAllViews();
-        for (SessionHub.LogItem it : SessionHub.getHistorySnapshot()) {
-            if (it.kind.equals("user")) {
-                LinearLayout row = Ui.hbox(this);
-                row.setGravity(Gravity.END);
-                TextView tv = t.label(this, it.text, 15, Color.WHITE, false);
-                tv.setBackground(t.round(this, t.accent, 18));
-                tv.setPadding(t.dp(this, 14), t.dp(this, 9), t.dp(this, 14), t.dp(this, 9));
-                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-                lp.setMargins(t.dp(this, 50), t.dp(this, 5), 0, t.dp(this, 5));
-                row.addView(tv, lp);
-                logBox.addView(row);
-            } else if (it.kind.equals("assistant")) {
-                TextView tv = t.label(this, it.text, 15, t.text1, false);
-                tv.setBackground(t.cardBg(this));
-                tv.setPadding(t.dp(this, 14), t.dp(this, 11), t.dp(this, 14), t.dp(this, 11));
-                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-                lp.setMargins(0, t.dp(this, 5), t.dp(this, 30), t.dp(this, 5));
-                logBox.addView(tv, lp);
-            } else if (it.kind.equals("tool")) {
-                TextView tv = t.label(this, "⚙ " + it.text, 12, t.text2, false);
-                tv.setPadding(t.dp(this, 4), t.dp(this, 4), t.dp(this, 4), t.dp(this, 4));
-                tv.setMaxLines(2);
-                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-                lp.setMargins(0, t.dp(this, 2), 0, t.dp(this, 2));
-                logBox.addView(tv, lp);
-            } else {
-                TextView tv = t.label(this, it.text, 12, it.kind.equals("warn") ? 0xFFE53935 : t.text3, false);
-                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-                lp.setMargins(0, t.dp(this, 4), 0, t.dp(this, 2));
-                logBox.addView(tv, lp);
-            }
-        }
-        logScroll.post(() -> logScroll.fullScroll(View.FOCUS_DOWN));
-        tvSubStatus.setText(SessionHub.getStatusLabel() + (SessionHub.getStatusDetail().isEmpty() ? "" : " · " + SessionHub.getStatusDetail()));
+    @Override protected void onDestroy() {
+        SessionManager.get(this).removeListener(this);
+        super.onDestroy();
     }
-
-    @Override public void onChanged() { runOnUiThread(this::rebuildLog); }
-    @Override protected void onDestroy() { SessionHub.removeListener(this); super.onDestroy(); }
 }

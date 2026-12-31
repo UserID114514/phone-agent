@@ -19,83 +19,72 @@ import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
-import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
 import android.widget.LinearLayout;
-import android.widget.ScrollView;
 import android.widget.TextView;
 
-import java.util.List;
-
-/** Minimal floating window (iOS / Miuix skin-aware). Collapsed = single pill; tap = expand + 插话. */
-public class OverlayService extends Service implements SessionHub.UiListener {
+/** Thin floating assistant overlay attached to the shared persistent Claude PTY session. */
+public class OverlayService extends Service implements SessionManager.Listener {
     private WindowManager wm;
     private View rootView;
     private WindowManager.LayoutParams lp;
-    private LinearLayout bodyBox, logBox;
-    private TextView tvDot, tvOneLine, tvChevron;
-    private EditText etInput;
-    private ScrollView logScroll;
-    private final Handler handler = new Handler(Looper.getMainLooper());
     private Theme t;
+
+    private LinearLayout bodyBox;
+    private TextView tvDot, tvStatus, tvRecentText, tvToggleArrow;
+    private EditText etInput;
+    private final Handler handler = new Handler(Looper.getMainLooper());
     private boolean expanded = false;
 
     @Override
     public void onCreate() {
         super.onCreate();
         wm = (WindowManager) getSystemService(WINDOW_SERVICE);
-        t = Theme.get(this);
-        startForegroundNotif();
-        SessionHub.addListener(this);
+        startFgNotification();
+        SessionManager.get(this).addListener(this);
         buildOverlay();
-        refreshUi();
     }
 
-    private void startForegroundNotif() {
-        String chId = "pa_float";
+    private void startFgNotification() {
+        String ch = "pa_overlay_ch";
         if (Build.VERSION.SDK_INT >= 26) {
             getSystemService(NotificationManager.class).createNotificationChannel(
-                    new NotificationChannel(chId, "Agent 悬浮窗", NotificationManager.IMPORTANCE_LOW));
+                    new NotificationChannel(ch, "悬浮助手", NotificationManager.IMPORTANCE_LOW));
         }
         Intent open = new Intent(this, MainActivity.class);
         PendingIntent pi = PendingIntent.getActivity(this, 0, open, PendingIntent.FLAG_IMMUTABLE);
-        Notification.Builder b = Build.VERSION.SDK_INT >= 26 ? new Notification.Builder(this, chId) : new Notification.Builder(this);
-        Notification n = b.setContentTitle("PhoneAgent")
-                .setContentText("悬浮窗运行中 · 点击打开主界面")
-                .setSmallIcon(getApplicationInfo().icon)
-                .setContentIntent(pi)
-                .build();
-        startForeground(1002, n);
+        Notification.Builder b = Build.VERSION.SDK_INT >= 26 ? new Notification.Builder(this, ch) : new Notification.Builder(this);
+        startForeground(2001, b.setContentTitle("PhoneAgent 悬浮助手")
+                .setContentText("点击返回主终端").setSmallIcon(getApplicationInfo().icon).setContentIntent(pi).build());
     }
 
     private int dp(float v) { return t.dp(this, v); }
 
     private void buildOverlay() {
         t = Theme.get(this);
-        if (rootView != null) {
-            try { wm.removeView(rootView); } catch (Exception ignored) {}
-        }
-
         LinearLayout root = Ui.vbox(this);
-        root.setBackground(t.round(this, withAlpha(t.card, 244), 22));
-        root.setPadding(0, dp(4), 0, dp(4));
+        // Subtle frosted card look with elevation
+        root.setBackground(t.round(this, t.dark ? 0xF218181C : 0xF8FFFFFF, 22));
+        root.setElevation(dp(8));
 
+        // Header row: status dot + current task + expand arrow
         LinearLayout header = Ui.hbox(this);
-        header.setPadding(dp(14), dp(8), dp(12), dp(8));
+        header.setPadding(dp(14), dp(10), dp(12), dp(10));
 
-        tvDot = t.label(this, "●", 12, Ui.GREEN, false);
+        tvDot = t.label(this, "●", 11, t.accent, false);
         header.addView(tvDot);
 
-        tvOneLine = t.label(this, SessionHub.getStatusLabel(), 12.5f, t.text1, true);
-        tvOneLine.setSingleLine(true);
-        tvOneLine.setEllipsize(TextUtils.TruncateAt.END);
-        tvOneLine.setPadding(dp(8), 0, dp(8), 0);
-        header.addView(tvOneLine, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        tvStatus = t.label(this, "已连接 · 待命", 12.5f, t.text1, true);
+        tvStatus.setSingleLine(true);
+        tvStatus.setEllipsize(TextUtils.TruncateAt.END);
+        tvStatus.setPadding(dp(8), 0, dp(6), 0);
+        header.addView(tvStatus, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
-        tvChevron = t.label(this, expanded ? "⌄" : "›", 17, t.text3, true);
-        tvChevron.setPadding(dp(4), 0, dp(2), 0);
-        header.addView(tvChevron);
+        tvToggleArrow = t.label(this, "⌄", 15, t.text3, true);
+        tvToggleArrow.setPadding(dp(4), 0, 0, 0);
+        header.addView(tvToggleArrow);
 
+        // Drag & tap handler
         final int[] touch = new int[3];
         header.setOnTouchListener((v, ev) -> {
             switch (ev.getAction()) {
@@ -125,176 +114,183 @@ public class OverlayService extends Service implements SessionHub.UiListener {
         root.addView(header);
 
         bodyBox = Ui.vbox(this);
-        bodyBox.setVisibility(expanded ? View.VISIBLE : View.GONE);
-        bodyBox.setPadding(dp(10), 0, dp(10), dp(4));
+        bodyBox.setVisibility(View.GONE);
+        bodyBox.setPadding(dp(10), 0, dp(10), dp(10));
 
-        logScroll = new ScrollView(this);
-        logBox = Ui.vbox(this);
-        logBox.setPadding(dp(10), dp(6), dp(10), dp(6));
-        logScroll.setBackground(t.round(this, t.cardSoft, 14));
-        logScroll.addView(logBox);
-        LinearLayout.LayoutParams slLp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(150));
-        slLp.setMargins(0, 0, 0, dp(8));
-        bodyBox.addView(logScroll, slLp);
+        // Latest screen summary block
+        tvRecentText = t.label(this, "", 12, t.text2, false);
+        tvRecentText.setMaxLines(5);
+        tvRecentText.setEllipsize(TextUtils.TruncateAt.END);
+        tvRecentText.setBackground(t.round(this, t.cardSoft, 14));
+        tvRecentText.setPadding(dp(10), dp(8), dp(10), dp(8));
+        bodyBox.addView(tvRecentText);
 
+        // Quick action row: Esc interrupt / Enter / Mode / Main UI
+        LinearLayout quick = Ui.hbox(this);
+        quick.setPadding(0, dp(8), 0, dp(8));
+        addQuickChip(quick, "中断 Esc", () -> { SessionManager.get(this).client.interrupt(); });
+        addQuickChip(quick, "回车", () -> { SessionManager.get(this).client.sendKey("ENTER"); });
+        addQuickChip(quick, "切模式", () -> { SessionManager.get(this).client.sendKey("SHIFT_TAB"); });
+        addQuickChip(quick, "主界面", () -> {
+            try { startActivity(new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); } catch (Exception ignored) {}
+        });
+        bodyBox.addView(quick);
+
+        // 插话 input row
         LinearLayout inRow = Ui.hbox(this);
         etInput = new EditText(this);
-        etInput.setHint("插话或下指令…");
+        etInput.setHint("插话 / 发送指令…");
         etInput.setHintTextColor(t.text3);
         etInput.setTextColor(t.text1);
-        etInput.setTextSize(12.5f);
+        etInput.setTextSize(13);
         etInput.setSingleLine(true);
         etInput.setBackground(t.round(this, t.cardSoft, 18));
         etInput.setPadding(dp(12), dp(8), dp(12), dp(8));
         etInput.setImeOptions(EditorInfo.IME_ACTION_SEND);
         etInput.setOnEditorActionListener((v, id, ev) -> {
             if (id == EditorInfo.IME_ACTION_SEND || (ev != null && ev.getKeyCode() == KeyEvent.KEYCODE_ENTER && ev.getAction() == KeyEvent.ACTION_DOWN)) {
-                submitText();
+                sendInterject();
                 return true;
             }
             return false;
         });
-        etInput.setOnFocusChangeListener((v, hasFocus) -> setFocusableWindow(hasFocus));
+        etInput.setOnFocusChangeListener((v, f) -> setOverlayFocusable(f));
         inRow.addView(etInput, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
-        TextView btnSend = t.label(this, "↑", 16, Color.WHITE, true);
-        btnSend.setGravity(Gravity.CENTER);
-        btnSend.setBackground(t.pillBg(this, t.accent));
-        btnSend.setOnClickListener(v -> submitText());
-        LinearLayout.LayoutParams bsLp = new LinearLayout.LayoutParams(dp(34), dp(34));
-        bsLp.setMargins(dp(6), 0, 0, 0);
-        inRow.addView(btnSend, bsLp);
+        TextView sendB = t.label(this, "发送", 13, Color.WHITE, true);
+        sendB.setGravity(Gravity.CENTER);
+        sendB.setBackground(t.pillBg(this, t.accent));
+        sendB.setPadding(dp(14), dp(9), dp(14), dp(9));
+        sendB.setOnClickListener(v -> sendInterject());
+        LinearLayout.LayoutParams sbLp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        sbLp.setMargins(dp(6), 0, 0, 0);
+        inRow.addView(sendB, sbLp);
         bodyBox.addView(inRow);
 
-        LinearLayout tinyRow = Ui.hbox(this);
-        tinyRow.setGravity(Gravity.END);
-        tinyRow.setPadding(dp(4), dp(6), dp(2), 0);
-        TextView bStop = t.label(this, "中断当前", 11, t.text3, false);
-        bStop.setPadding(dp(8), dp(2), dp(8), dp(2));
-        bStop.setOnClickListener(v -> SessionHub.interruptCurrent());
-        TextView bHome = t.label(this, "回桌面", 11, t.text3, false);
-        bHome.setPadding(dp(8), dp(2), dp(8), dp(2));
-        bHome.setOnClickListener(v -> new Thread(() -> RootBridge.su("input keyevent KEYCODE_HOME", 8)).start());
-        TextView bMain = t.label(this, "主界面", 11, t.accent, false);
-        bMain.setPadding(dp(8), dp(2), dp(4), dp(2));
-        bMain.setOnClickListener(v -> {
-            try { startActivity(new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); } catch (Exception ignored) {}
-        });
-        tinyRow.addView(bStop);
-        tinyRow.addView(bHome);
-        tinyRow.addView(bMain);
-        bodyBox.addView(tinyRow);
+        // Close overlay tiny button
+        TextView closeT = t.label(this, "收起悬浮窗 ×", 11, t.text3, false);
+        closeT.setGravity(Gravity.CENTER);
+        closeT.setPadding(dp(8), dp(8), dp(8), dp(2));
+        closeT.setOnClickListener(v -> stopSelf());
+        bodyBox.addView(closeT);
 
         root.addView(bodyBox);
         rootView = root;
 
         lp = new WindowManager.LayoutParams(
-                dp(expanded ? 300 : 224),
+                dp(expanded ? 316 : 236),
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 Build.VERSION.SDK_INT >= 26 ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY : WindowManager.LayoutParams.TYPE_PHONE,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
                 PixelFormat.TRANSLUCENT);
         lp.gravity = Gravity.TOP | Gravity.END;
-        lp.x = dp(14);
-        lp.y = dp(112);
+        lp.x = dp(12);
+        lp.y = dp(96);
 
         wm.addView(rootView, lp);
-        rebuildLogs();
+        refreshContent();
+        // Ensure underlying session bridge is connected
+        SessionManager.get(this).connect("default");
     }
 
-    private int withAlpha(int color, int alpha) {
-        return Color.argb(alpha, Color.red(color), Color.green(color), Color.blue(color));
+    private void addQuickChip(LinearLayout row, String text, Runnable onClick) {
+        TextView tv = t.label(this, text, 11, t.text1, true);
+        tv.setGravity(Gravity.CENTER);
+        tv.setBackground(t.round(this, t.cardSoft, 10));
+        tv.setPadding(dp(8), dp(7), dp(8), dp(7));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        lp.setMargins(dp(2), 0, dp(2), 0);
+        row.addView(tv, lp);
+        tv.setOnClickListener(v -> onClick.run());
     }
 
     private void toggleExpand() {
         expanded = !expanded;
         bodyBox.setVisibility(expanded ? View.VISIBLE : View.GONE);
-        tvChevron.setText(expanded ? "⌄" : "›");
-        lp.width = dp(expanded ? 300 : 224);
-        lp.height = WindowManager.LayoutParams.WRAP_CONTENT;
+        tvToggleArrow.setText(expanded ? "⌃" : "⌄");
+        lp.width = dp(expanded ? 316 : 236);
         try { wm.updateViewLayout(rootView, lp); } catch (Exception ignored) {}
-        rebuildLogs();
+        refreshContent();
     }
 
-    private void setFocusableWindow(boolean focusable) {
+    private void setOverlayFocusable(boolean focusable) {
         if (lp == null || rootView == null) return;
         if (focusable) {
             lp.flags &= ~WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE;
         } else {
             lp.flags |= WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE;
-            etInput.clearFocus();
+            if (etInput != null) etInput.clearFocus();
             try {
-                InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
-                imm.hideSoftInputFromWindow(etInput.getWindowToken(), 0);
+                android.view.inputmethod.InputMethodManager imm = (android.view.inputmethod.InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+                if (etInput != null) imm.hideSoftInputFromWindow(etInput.getWindowToken(), 0);
             } catch (Exception ignored) {}
         }
         try { wm.updateViewLayout(rootView, lp); } catch (Exception ignored) {}
     }
 
-    private void submitText() {
+    private void sendInterject() {
         String s = etInput.getText() != null ? etInput.getText().toString().trim() : "";
         etInput.setText("");
-        setFocusableWindow(false);
+        setOverlayFocusable(false);
         if (s.isEmpty()) return;
-        new Thread(() -> {
-            RootBridge.ensureRootd(this);
-            SessionHub.sendOrInterrupt(this, s);
-        }).start();
-    }
 
-    private void refreshUi() {
-        if (tvDot == null) return;
-        t = Theme.get(this);
-        int c = SessionHub.getStatusColor();
-        int dot = c == 1 ? 0xFFF59E0B : (c == 2 ? 0xFF34D399 : (c == 3 ? 0xFFEF4444 : t.text3));
-        tvDot.setTextColor(dot);
-
-        String line = SessionHub.getStatusLabel();
-        List<SessionHub.LogItem> items = SessionHub.getHistorySnapshot();
-        for (int i = items.size() - 1; i >= 0; i--) {
-            SessionHub.LogItem it = items.get(i);
-            if ("tool".equals(it.kind)) { line = it.text; break; }
-            if ("assistant".equals(it.kind)) { line = it.text; break; }
-        }
-        tvOneLine.setText(line);
-        rebuildLogs();
-    }
-
-    private void rebuildLogs() {
-        if (logBox == null) return;
-        logBox.removeAllViews();
-        t = Theme.get(this);
-        List<SessionHub.LogItem> items = SessionHub.getHistorySnapshot();
-        int start = Math.max(0, items.size() - 12);
-        for (int i = start; i < items.size(); i++) {
-            SessionHub.LogItem it = items.get(i);
-            TextView tv = t.label(this, "", 11.5f, t.text2, false);
-            tv.setMaxLines(2);
-            tv.setEllipsize(TextUtils.TruncateAt.END);
-            switch (it.kind) {
-                case "user": tv.setText("你：" + it.text); tv.setTextColor(t.accent); break;
-                case "assistant": tv.setText(it.text); tv.setTextColor(t.text1); break;
-                case "tool": tv.setText("⚙ " + it.text); tv.setTextColor(t.text3); break;
-                case "warn": tv.setText(it.text); tv.setTextColor(0xFFEF4444); break;
-                default: tv.setText("· " + it.text); tv.setTextColor(t.text3); break;
+        SessionManager sm = SessionManager.get(this);
+        if (sm.client == null || !sm.client.isRunning()) sm.connect("default");
+        // If Claude currently busy (shows esc to interrupt), send Esc first then text+Enter
+        String hint = sm.getStatusHint();
+        boolean busy = hint != null && hint.contains("正在");
+        // Use interject with interrupt flag on busy, pure text+Enter otherwise
+        if (busy) {
+            sm.client.sendKey("ESC");
+            handler.postDelayed(() -> {
+                if (sm.client != null) {
+                    sm.client.sendText(s);
+                    handler.postDelayed(() -> sm.client.sendKey("ENTER"), 160);
+                }
+            }, 300);
+        } else {
+            if (sm.client != null) {
+                sm.client.sendText(s);
+                handler.postDelayed(() -> sm.client.sendKey("ENTER"), 120);
             }
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-            lp.setMargins(0, dp(2), 0, dp(2));
-            logBox.addView(tv, lp);
         }
-        if (logScroll != null) logScroll.post(() -> logScroll.fullScroll(View.FOCUS_DOWN));
+        tvStatus.setText("已发送插话：" + (s.length() > 12 ? s.substring(0, 12) + "…" : s));
     }
 
-    @Override public void onChanged() { handler.post(this::refreshUi); }
-    @Override public int onStartCommand(Intent intent, int flags, int startId) { return START_STICKY; }
+    private void refreshContent() {
+        if (tvStatus == null) return;
+        SessionManager sm = SessionManager.get(this);
+        String hint = sm.getStatusHint();
+        tvStatus.setText(hint == null || hint.isEmpty() ? "Claude 就绪" : hint);
+        tvDot.setTextColor(hint != null && hint.contains("正在") ? 0xFFF59E0B : t.accent);
+        String plain = sm.term.plainTail(5);
+        tvRecentText.setText(plain.isEmpty() ? "等待屏幕输出…" : plain);
+    }
+
+    // ==================== SessionManager.Listener ====================
+    @Override public void onTermUpdated(TerminalEmulator term) { handler.post(this::refreshContent); }
+    @Override public void onConnectionChanged(boolean connected) { handler.post(this::refreshContent); }
+    @Override public void onHistoryReady(String json) {}
+    @Override public void onSessionMeta(String key, String resumeId) {}
+    @Override public void onStatusHint(String text) { handler.post(this::refreshContent); }
+
+    @Override public int onStartCommand(Intent intent, int flags, int startId) {
+        // Re-read theme on restart
+        Theme newT = Theme.get(this);
+        if (rootView != null && (newT.dark != t.dark || !newT.style.equals(t.style))) {
+            t = newT;
+            try { wm.removeView(rootView); } catch (Exception ignored) {}
+            rootView = null;
+            buildOverlay();
+        }
+        return START_STICKY;
+    }
+
     @Override public IBinder onBind(Intent intent) { return null; }
 
-    @Override
-    public void onDestroy() {
-        SessionHub.removeListener(this);
-        if (rootView != null) {
-            try { wm.removeView(rootView); } catch (Exception ignored) {}
-        }
+    @Override public void onDestroy() {
+        SessionManager.get(this).removeListener(this);
+        if (rootView != null) { try { wm.removeView(rootView); } catch (Exception ignored) {} }
         super.onDestroy();
     }
 }
